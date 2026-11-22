@@ -6,6 +6,13 @@ using UnityEngine.AddressableAssets;
 using UnityEngine.ResourceManagement.AsyncOperations;
 using UnityEngine.ResourceManagement.ResourceLocations;
 using Object = UnityEngine.Object;
+#if UNITY_WEBGL && !UNITY_EDITOR
+using Cysharp.Threading.Tasks;
+using UnityEngine.ResourceManagement;
+using UnityEngine.ResourceManagement.ResourceProviders;
+using UnityEngine.ResourceManagement.Util;
+using Stopwatch = System.Diagnostics.Stopwatch;
+#endif
 
 namespace KFramework
 {
@@ -28,7 +35,13 @@ public class AssetService : KSingleton<AssetService>, IAssetService
     private readonly Dictionary<string, List<AsyncOperationHandle>> _labelHandles = new();
 
     /// <summary>进行中的批次，并发调用共用同一次加载。</summary>
-    private readonly Dictionary<string, Task> _labelLoading = new();
+    private readonly Dictionary<string, LabelLoad> _labelLoading = new();
+
+    private sealed class LabelLoad
+    {
+        public readonly TaskCompletionSource<bool> Completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public bool Released;
+    }
 
     protected override void OnServiceInit()
     {
@@ -50,28 +63,46 @@ public class AssetService : KSingleton<AssetService>, IAssetService
 
         if (!_labelAssets.ContainsKey(label))
         {
-            if (_labelLoading.TryGetValue(label, out var inFlight))
+            if (!_labelLoading.TryGetValue(label, out var pending))
             {
-                await inFlight;
+                pending = new LabelLoad();
+                _labelLoading.Add(label, pending);
+                _ = LoadPendingLabelAsync(label, pending, onProgress);
             }
-            else
-            {
-                var task = LoadLabelAsync(label, onProgress);
-                _labelLoading[label] = task;
-                await task;
-                _labelLoading.Remove(label);
-            }
+
+            await pending.Completion.Task;
+            if (pending.Released) return Array.Empty<T>();
         }
 
         return _labelAssets.TryGetValue(label, out var loaded) ? CastList<T>(loaded) : Array.Empty<T>();
     }
 
-    private async Task LoadLabelAsync(string label, Action<int, int> onProgress)
+    private async Task LoadPendingLabelAsync(string label, LabelLoad pending, Action<int, int> onProgress)
+    {
+        try
+        {
+            await LoadLabelAsync(label, pending, onProgress);
+            pending.Completion.SetResult(true);
+        }
+        catch (Exception e)
+        {
+            pending.Completion.SetException(e);
+        }
+        finally
+        {
+            if (_labelLoading.TryGetValue(label, out var current) && current == pending)
+                _labelLoading.Remove(label);
+        }
+    }
+
+    private async Task LoadLabelAsync(string label, LabelLoad pending, Action<int, int> onProgress)
     {
 #if UNITY_EDITOR
         // Editor 下游戏资源是直接引用，随配置天然可用，无需真正加载。
         await Task.Yield();
+        if (pending.Released) return;
         onProgress?.Invoke(1, 1);
+        if (pending.Released) return;
         _labelAssets[label] = Array.Empty<Object>();
         _labelHandles[label] = new List<AsyncOperationHandle>();
         return;
@@ -85,6 +116,12 @@ public class AssetService : KSingleton<AssetService>, IAssetService
         catch (Exception e)
         {
             Debug.LogError($"[AssetService] 批次 '{label}' 找不到资源: {e.Message}");
+            if (locationHandle.IsValid()) Addressables.Release(locationHandle);
+            return;
+        }
+
+        if (pending.Released)
+        {
             if (locationHandle.IsValid()) Addressables.Release(locationHandle);
             return;
         }
@@ -119,53 +156,217 @@ public class AssetService : KSingleton<AssetService>, IAssetService
             return;
         }
 
-        // 整批交给 Addressables 一次请求：内部按依赖合并成一组操作，只暴露一个句柄。
-        // 逐个 LoadAssetAsync 会为每个资源建一个句柄并逐帧轮询，WebGL 单线程下这是主要开销。
-        // releaseDependenciesOnFailure: false —— 单个资源失败不影响其余资源，与原行为一致。
-        var handle = Addressables.LoadAssetsAsync<Object>(handleLocations, null, false);
-
-        // 进度直接读整批的完成百分比：每帧 O(1)，不再扫描整个句柄列表。
-        while (!handle.IsDone)
+        var handles = new List<AsyncOperationHandle>();
+        bool keepHandles = false;
+        try
         {
-            onProgress?.Invoke(Mathf.RoundToInt(handle.PercentComplete * total), total);
-            await Task.Yield();
-        }
-        onProgress?.Invoke(total, total);
+#if UNITY_WEBGL
+            var loaded = await LoadWebGLLocationsAsync(label, handleLocations, handles, pending, onProgress);
+#else
+            var loaded = await LoadLocationsAsync(label, handleLocations, handles, pending, onProgress);
+#endif
+            if (pending.Released) return;
 
-        if (handle.Status != AsyncOperationStatus.Succeeded)
-            Debug.LogWarning($"[AssetService] 批次 '{label}' 有资源加载失败（共 {total} 个地址）");
-
-        // 结果与请求的 locations 一一对应，失败位为 null。
-        var loaded = handle.Result;
-        var results = new List<Object>(total);
-        for (int i = 0; i < handleLocations.Count; i++)
-        {
-            var asset = loaded != null && i < loaded.Count ? loaded[i] : null;
-            if (asset == null)
+            var results = new List<Object>(total);
+            for (int i = 0; i < total; i++)
             {
-                Debug.LogWarning($"[AssetService] 批次 '{label}' 中资源加载失败: {handleLocations[i].PrimaryKey}");
-                continue;
+                var asset = loaded != null && i < loaded.Count ? loaded[i] : null;
+                if (asset == null)
+                {
+                    Debug.LogWarning($"[AssetService] 批次 '{label}' 中资源加载失败: {handleLocations[i].PrimaryKey}");
+                    continue;
+                }
+
+                results.Add(asset);
+                if (handleLocations[i].PrimaryKey is string primaryKey)
+                    _byPath[primaryKey] = asset;
             }
 
-            results.Add(asset);
-            if (handleLocations[i].PrimaryKey is string primaryKey)
-                _byPath[primaryKey] = asset;
+            _labelAssets[label] = results;
+            _labelHandles[label] = handles;
+            keepHandles = true;
+        }
+        finally
+        {
+            if (!keepHandles) ReleaseHandles(handles);
+            if (locationHandle.IsValid()) Addressables.Release(locationHandle);
+        }
+#endif
+    }
+
+#if !UNITY_EDITOR
+    private static async Task<IList<Object>> LoadLocationsAsync(string label, IList<IResourceLocation> locations,
+        List<AsyncOperationHandle> handles, LabelLoad pending, Action<int, int> onProgress)
+    {
+        // 单个资源失败时保留其余资源，失败位保留为 null。
+        var handle = Addressables.LoadAssetsAsync<Object>(locations, null, false);
+        handles.Add(handle);
+
+        // Addressables 的组进度会遍历子操作，仅在调用方需要进度时读取。
+        while (!handle.IsDone)
+        {
+            if (pending.Released) return null;
+            onProgress?.Invoke(Mathf.RoundToInt(handle.PercentComplete * locations.Count), locations.Count);
+            await Task.Yield();
+        }
+        if (pending.Released) return null;
+        onProgress?.Invoke(locations.Count, locations.Count);
+
+        if (handle.Status != AsyncOperationStatus.Succeeded)
+            Debug.LogWarning($"[AssetService] 批次 '{label}' 有资源加载失败（共 {locations.Count} 个地址）");
+
+        return handle.Result;
+    }
+#endif
+
+#if UNITY_WEBGL && !UNITY_EDITOR
+    private const int WebGLAssetReadBudgetMilliseconds = 4;
+
+    private static async Task<IList<Object>> LoadWebGLLocationsAsync(string label, IList<IResourceLocation> locations,
+        List<AsyncOperationHandle> handles, LabelLoad pending, Action<int, int> onProgress)
+    {
+        var manager = Addressables.ResourceManager;
+        var dependenciesByLocation = new IList<IResourceLocation>[locations.Count];
+        var bundleHandles = new Dictionary<IResourceLocation, AsyncOperationHandle<IAssetBundleResource>>();
+
+        // 下载仍交给 Addressables。每个 Bundle 只请求一次，由批次持有其句柄。
+        for (int i = 0; i < locations.Count; i++)
+        {
+            var location = locations[i];
+            if (manager.GetResourceProvider(typeof(Object), location)?.GetType() != typeof(BundledAssetProvider))
+                continue;
+
+            var dependencies = location.Dependencies;
+            if (dependencies == null || dependencies.Count == 0 || !SupportsDirectBundleRead(manager, dependencies))
+                continue;
+
+            dependenciesByLocation[i] = dependencies;
+            foreach (var dependency in dependencies)
+            {
+                if (bundleHandles.ContainsKey(dependency)) continue;
+                var handle = manager.ProvideResource<IAssetBundleResource>(dependency);
+                handles.Add(handle);
+                bundleHandles.Add(dependency, handle);
+            }
         }
 
-        _labelAssets[label] = results;
-        _labelHandles[label] = new List<AsyncOperationHandle> { handle };
-        Addressables.Release(locationHandle);
+        var openedBundles = new Dictionary<IResourceLocation, AssetBundle>();
+        onProgress?.Invoke(0, locations.Count);
+        foreach (var pair in bundleHandles)
+        {
+            if (pending.Released) return null;
+            var handle = pair.Value;
+            while (!handle.IsDone)
+            {
+                await UniTask.NextFrame();
+                if (pending.Released) return null;
+            }
+
+            if (handle.IsValid() && handle.Status == AsyncOperationStatus.Succeeded
+                && handle.Result?.GetAssetBundle() is AssetBundle bundle
+                && bundle != null)
+                openedBundles.Add(pair.Key, bundle);
+        }
+
+        var results = new Object[locations.Count];
+        var fallbackLocations = new List<IResourceLocation>();
+        var fallbackIndices = new List<int>();
+        var slice = Stopwatch.StartNew();
+        for (int i = 0; i < locations.Count; i++)
+        {
+            if (pending.Released) return null;
+            var dependencies = dependenciesByLocation[i];
+            if (dependencies != null && HaveAllBundles(openedBundles, dependencies))
+                results[i] = ReadBundleAsset(manager, openedBundles[dependencies[0]], locations[i]);
+
+            if (results[i] == null)
+            {
+                fallbackLocations.Add(locations[i]);
+                fallbackIndices.Add(i);
+            }
+
+            if (slice.ElapsedMilliseconds < WebGLAssetReadBudgetMilliseconds) continue;
+            onProgress?.Invoke(i + 1 - fallbackLocations.Count, locations.Count);
+            await UniTask.NextFrame();
+            slice.Restart();
+        }
+
+        if (pending.Released) return null;
+        int directCount = locations.Count - fallbackLocations.Count;
+        if (fallbackLocations.Count == 0)
+        {
+            onProgress?.Invoke(directCount, locations.Count);
+            return results;
+        }
+
+        Action<int, int> fallbackProgress = onProgress == null ? null :
+            (completed, _) => onProgress(directCount + completed, locations.Count);
+        var fallback = await LoadLocationsAsync(label, fallbackLocations, handles, pending, fallbackProgress);
+        for (int i = 0; fallback != null && i < fallback.Count && i < fallbackIndices.Count; i++)
+            results[fallbackIndices[i]] = fallback[i];
+        return results;
+    }
+
+    private static bool SupportsDirectBundleRead(ResourceManager manager, IList<IResourceLocation> dependencies)
+    {
+        // 已设置整包预加载时，让原 provider 保留该包的额外加载行为。
+        if (dependencies[0].Data is AssetBundleRequestOptions options
+            && options.AssetLoadMode != AssetLoadMode.RequestedAssetAndDependencies)
+            return false;
+
+        foreach (var dependency in dependencies)
+            if (manager.GetResourceProvider(typeof(IAssetBundleResource), dependency)?.GetType() != typeof(AssetBundleProvider))
+                return false;
+        return true;
+    }
+
+    private static bool HaveAllBundles(Dictionary<IResourceLocation, AssetBundle> openedBundles,
+        IList<IResourceLocation> dependencies)
+    {
+        foreach (var dependency in dependencies)
+            if (!openedBundles.ContainsKey(dependency)) return false;
+        return true;
+    }
+
+    private static Object ReadBundleAsset(ResourceManager manager, AssetBundle bundle, IResourceLocation location)
+    {
+        try
+        {
+            var path = manager.TransformInternalId(location);
+            if (!ResourceManagerConfig.ExtractKeyAndSubKey(path, out var mainPath, out var subKey))
+                return bundle.LoadAsset(path, typeof(Object));
+
+            foreach (var asset in bundle.LoadAssetWithSubAssets(mainPath, typeof(Object)))
+                if (asset != null && asset.name == subKey) return asset;
+        }
+        catch (Exception e)
+        {
+            Debug.LogWarning($"[AssetService] WebGL 读取 {location.PrimaryKey} 失败，改用异步加载: {e.Message}");
+        }
+
+        return null;
+    }
 #endif
+
+    private static void ReleaseHandles(List<AsyncOperationHandle> handles)
+    {
+        for (int i = handles.Count - 1; i >= 0; i--)
+            if (handles[i].IsValid()) Addressables.Release(handles[i]);
     }
 
     public void ReleaseLabel(string label)
     {
         if (string.IsNullOrEmpty(label)) return;
 
+        if (_labelLoading.TryGetValue(label, out var pending))
+        {
+            pending.Released = true;
+            _labelLoading.Remove(label);
+        }
+
         if (_labelHandles.TryGetValue(label, out var handles))
         {
-            foreach (var handle in handles)
-                if (handle.IsValid()) Addressables.Release(handle);
+            ReleaseHandles(handles);
             _labelHandles.Remove(label);
         }
 
@@ -271,13 +472,15 @@ public class AssetService : KSingleton<AssetService>, IAssetService
 
     public void ReleaseAll()
     {
+        foreach (var pending in _labelLoading.Values)
+            pending.Released = true;
+        _labelLoading.Clear();
+
         foreach (var handles in _labelHandles.Values)
-            foreach (var handle in handles)
-                if (handle.IsValid()) Addressables.Release(handle);
+            ReleaseHandles(handles);
 
         _labelHandles.Clear();
         _labelAssets.Clear();
-        _labelLoading.Clear();
         _byPath.Clear();
     }
 
