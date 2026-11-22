@@ -44,7 +44,7 @@ public class UILoadingPanel : UIPanel
     public TMP_Text CaptionText;
     [Tooltip("逐字 8bit 音效")]
     public AudioClip CaptionBlipSfx;
-    [Tooltip("逐字音效分类：决定混音路由与限流")]
+    [Tooltip("加载面板开关音效与字幕逐字音共用的混音和限流分类")]
     public SoundCategory CaptionBlipCategory;
     [Range(0f, 1f)] public float CaptionBlipVolume = 0.5f;
     [Tooltip("音高随机幅度，避免每字音高一致显得机械")]
@@ -137,6 +137,8 @@ public class UILoadingPanel : UIPanel
     /// 自本次打开起已展示的时长（秒）。供关闭方据此保证最短展示时间。
     /// </summary>
     public float ShownDuration => _openedAt < 0f ? 0f : Time.time - _openedAt;
+
+    protected override SoundCategory PanelSoundCategory => CaptionBlipCategory;
 
     protected override void OnOpen()
     {
@@ -457,10 +459,7 @@ public class UILoadingPanel : UIPanel
     /// <summary>每字一声 8bit 方波，音高在 <see cref="CaptionBlipPitchRange"/> 内随机。</summary>
     private void PlayCaptionBlip()
     {
-        if (CaptionBlipSfx == null || SoundService.Instance == null)
-            return;
-
-        var emitter = SoundService.Instance.PlaySound(CaptionBlipSfx, CaptionBlipVolume, CaptionBlipCategory);
+        var emitter = PlayPanelSound(CaptionBlipSfx, CaptionBlipVolume);
         emitter?.WithRandomPitch(CaptionBlipPitchRange);
     }
 

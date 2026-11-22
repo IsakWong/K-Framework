@@ -161,7 +161,7 @@ public class UIPanel : MonoBehaviour
         EnhancedLog.Log($"[UIService]{name} OpenAsyncInternal");
         Visible = true;
         IsSuspended = false;
-        if (OpenAudio) SoundService.Instance.PlaySound(OpenAudio);
+        PlayPanelSound(OpenAudio);
 
         var anim = GetEffectiveAnimation();
         CanvasGroup cg = null;
@@ -235,7 +235,7 @@ public class UIPanel : MonoBehaviour
         if (EnableBackgroundBlur)
             OnBackgroundBlurRequested?.Invoke(this, false);
 
-        if (CloseAudio) SoundService.Instance.PlaySound(CloseAudio);
+        PlayPanelSound(CloseAudio);
     }
 
     /// <summary>
@@ -368,6 +368,21 @@ public class UIPanel : MonoBehaviour
     // ════════════════════════════════════════════════
     // 工具
     // ════════════════════════════════════════════════
+
+    protected virtual SoundCategory PanelSoundCategory => null;
+
+    protected SoundEmitter PlayPanelSound(AudioClip clip, float volume = 1f)
+    {
+        if (clip == null) return null;
+        var sound = SoundService.Instance;
+        if (sound == null) return null;
+
+        return sound.CreateSoundBuilder()
+            .OverrideClip(clip)
+            .OverrideVolume(volume)
+            .WithSpatialBlend(0f)
+            .Play(PanelSoundCategory);
+    }
 
     protected virtual UIAnimation GetEffectiveAnimation()
     {
