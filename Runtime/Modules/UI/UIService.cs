@@ -95,6 +95,7 @@ public class UIService : PersistentSingleton<UIService>, IUIService
         var settings = ResolveSettings();
         var renderMode = settings != null ? settings.CanvasRenderMode : RenderMode.ScreenSpaceCamera;
         var referenceResolution = settings != null ? settings.ReferenceResolution : new Vector2(1920f, 1080f);
+        var referencePixelsPerUnit = settings != null ? settings.ReferencePixelsPerUnit : 100f;
         var matchWidthOrHeight = settings != null ? settings.MatchWidthOrHeight : 1f;
         var sortingLayerName = settings != null ? settings.SortingLayerName : "AboveUI";
         var planeDistance = settings != null ? settings.PlaneDistance : 1f;
@@ -113,6 +114,7 @@ public class UIService : PersistentSingleton<UIService>, IUIService
         var scaler = go.AddComponent<CanvasScaler>();
         scaler.uiScaleMode = CanvasScaler.ScaleMode.ScaleWithScreenSize;
         scaler.referenceResolution = referenceResolution;
+        scaler.referencePixelsPerUnit = referencePixelsPerUnit;
         scaler.screenMatchMode = CanvasScaler.ScreenMatchMode.MatchWidthOrHeight;
         scaler.matchWidthOrHeight = matchWidthOrHeight;
 

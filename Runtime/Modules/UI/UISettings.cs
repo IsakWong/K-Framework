@@ -19,6 +19,10 @@ namespace KFramework
         private Vector2 _referenceResolution = new(1920f, 1080f);
 
         [SerializeField]
+        [Tooltip("CanvasScaler 参考每单位像素（默认 100；1×/16 PPU 像素 UI 在 1080p 下设 64 实现 4× 严格对齐）")]
+        private float _referencePixelsPerUnit = 100f;
+
+        [SerializeField]
         [Range(0f, 1f)]
         [Tooltip("0 = 按宽度适配，1 = 按高度适配")]
         private float _matchWidthOrHeight = 1f;
@@ -33,6 +37,7 @@ namespace KFramework
 
         public RenderMode CanvasRenderMode => _renderMode;
         public Vector2 ReferenceResolution => _referenceResolution;
+        public float ReferencePixelsPerUnit => _referencePixelsPerUnit > 0f ? _referencePixelsPerUnit : 100f;
         public float MatchWidthOrHeight => _matchWidthOrHeight;
         public string SortingLayerName => _sortingLayerName;
         public float PlaneDistance => _planeDistance;
