@@ -65,11 +65,11 @@ public class KGameCore
         => Instance.RequireModule<T>();
 
     public static T GetSystem<T>() where T : class, IModule
-        => Instance.GetModule<T>();
+        => Instance?.GetModule<T>();
 
     [Obsolete("Use GetSystem<T>() instead")]
     public static T SystemAt<T>() where T : class, IModule
-        => Instance.GetModule<T>();
+        => Instance?.GetModule<T>();
 
     // ═══════════════════════════════════════════════════════════════
     //  Module Registry（动态装卸模块 IModule）

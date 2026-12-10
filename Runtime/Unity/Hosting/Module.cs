@@ -51,8 +51,8 @@ namespace KFramework
         /// <summary>获取模块，不存在则自动创建并注册（RequireModule 语义）。</summary>
         public static T Instance => KGameCore.Instance.RequireModule<T>();
 
-        /// <summary>获取模块，不存在返回 null（不创建）。</summary>
-        public static T NullableInstance => KGameCore.Instance.GetModule<T>();
+        /// <summary>获取模块，不存在或 KGameCore 未启动时返回 null（不创建）。</summary>
+        public static T NullableInstance => KGameCore.Instance?.GetModule<T>();
 
         #region IModule
 
