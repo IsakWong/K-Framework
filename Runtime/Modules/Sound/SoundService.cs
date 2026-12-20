@@ -12,6 +12,8 @@ public class SoundService : PersistentSingleton<SoundService>, ISoundService
     // ─── SFX Pool (via PoolService) ───
     private readonly List<SoundEmitter> activeSoundEmitters = new();
     public readonly LinkedList<SoundEmitter> FrequentSoundEmitters = new();
+    /// <summary>当前活跃音效列表（只读视图，供调试与观测使用）。</summary>
+    public IReadOnlyList<SoundEmitter> ActiveEmitters => activeSoundEmitters;
 
     private SoundEmitter soundEmitterPrefab;
     [SerializeField] private int poolPreloadCount = 10;
@@ -275,16 +277,73 @@ public class SoundService : PersistentSingleton<SoundService>, ISoundService
     public AudioListener AudioListener;
     public GameObject ListenerTarget;
 
+    [Header("2D Listener")]
+    [Tooltip("听者位置向主相机中心偏置的权重（0=纯角色，0.2~0.3=兼顾瞄准视野）")]
+    [SerializeField, Range(0f, 0.5f)] private float listenerCameraWeight = 0.25f;
+
+    /// <summary>听者向主相机中心融合的权重。</summary>
+    public float ListenerCameraWeight
+    {
+        get => listenerCameraWeight;
+        set => listenerCameraWeight = Mathf.Clamp01(value);
+    }
+
+    /// <summary>当前统一 2D 听者世界坐标（所有 2D 空间音效与环境声共用此听觉中心）。</summary>
+    public Vector2 ListenerPosition2D { get; private set; }
+
     public void InitAudioListener(GameObject obj)
     {
         ListenerTarget = obj;
+        UpdateListenerPosition();
+    }
+
+    private void UpdateListenerPosition()
+    {
+        Vector2 pos;
+        if (ListenerTarget != null)
+        {
+            Vector2 playerPos = ListenerTarget.transform.position;
+            Camera mainCam = Camera.main;
+            if (mainCam != null && listenerCameraWeight > 0.001f)
+            {
+                Vector2 camPos = mainCam.transform.position;
+                // 仅在相机确实跟随角色时融合，避免过场/远处镜头把听觉中心拉离角色。
+                if ((camPos - playerPos).sqrMagnitude <= 400f)
+                    pos = SpatialAudio2D.ComputeListenerPosition(playerPos, camPos, listenerCameraWeight);
+                else
+                    pos = playerPos;
+            }
+            else
+            {
+                pos = playerPos;
+            }
+        }
+        else if (Camera.main != null)
+        {
+            pos = Camera.main.transform.position;
+        }
+        else if (AudioListener != null)
+        {
+            pos = AudioListener.transform.position;
+        }
+        else
+        {
+            return;
+        }
+
+        ListenerPosition2D = pos;
+        if (AudioListener != null)
+            AudioListener.transform.position = new Vector3(pos.x, pos.y, 0f);
     }
 
     private void LateUpdate()
     {
-        if (ListenerTarget)
+        UpdateListenerPosition();
+        for (int i = activeSoundEmitters.Count - 1; i >= 0; i--)
         {
-            AudioListener.transform.position = ListenerTarget.transform.position;
+            var emitter = activeSoundEmitters[i];
+            if (emitter != null)
+                emitter.UpdateSpatial(ListenerPosition2D, _userSfxVolume);
         }
     }
 
@@ -298,9 +357,19 @@ public class SoundService : PersistentSingleton<SoundService>, ISoundService
     /// <summary>当前正在播放的音乐片段（用于外部判断是否需要切换）</summary>
     public AudioClip CurrentMusicClip => currentMusic ? currentMusic.clip : null;
     private readonly LinkedList<AudioSource> musicStack = new();
+    private readonly Dictionary<AudioSource, float> _musicTrackScales = new();
     private float musicPitch = 1f;
     [SerializeField] private AudioMixerGroup musicMixerGroup;
-    public AudioMixerGroup MusicMixerGroup { get => musicMixerGroup; set => musicMixerGroup = value; }
+    public AudioMixerGroup MusicMixerGroup
+    {
+        get => musicMixerGroup;
+        set
+        {
+            musicMixerGroup = value;
+            if (audioMixer == null && value != null)
+                audioMixer = value.audioMixer;
+        }
+    }
 
     /// <summary>当前音乐播放音高（1 = 原速，可运行时补间，如子弹时间慢放）</summary>
     public float MusicPitch
@@ -323,6 +392,7 @@ public class SoundService : PersistentSingleton<SoundService>, ISoundService
             if (source) Destroy(source);
         }
         musicStack.Clear();
+        _musicTrackScales.Clear();
         currentMusic = null;
         previousMusic = null;
     }
@@ -344,34 +414,106 @@ public class SoundService : PersistentSingleton<SoundService>, ISoundService
 
             DOVirtual.DelayedCall(crossFadeTime + 0.1f, () =>
             {
-                if (toDestroy) Destroy(toDestroy);
+                if (toDestroy)
+                {
+                    _musicTrackScales.Remove(toDestroy);
+                    Destroy(toDestroy);
+                }
             });
         }
     }
 
     public void PlayMusic(AudioClip clip, SoundCategory category = null, float volumeScale = 1.0f)
     {
-        MusicVolume = volumeScale;
         if (clip == null) return;
-        if (currentMusic && currentMusic.clip == clip) return;
+        float clampedScale = Mathf.Clamp01(volumeScale);
+        if (currentMusic && currentMusic.clip == clip)
+        {
+            _musicTrackScales[currentMusic] = clampedScale;
+            if (fading <= 0f)
+                currentMusic.volume = clampedScale * _userMusicVolume;
+            return;
+        }
+
+        var group = category?.mixerGroup ?? musicMixerGroup;
+        if (audioMixer == null && group != null)
+            audioMixer = group.audioMixer;
 
         previousMusic = musicStack.Last?.Value;
 
         currentMusic = gameObject.AddComponent<AudioSource>();
         currentMusic.clip = clip;
-        currentMusic.outputAudioMixerGroup = category?.mixerGroup ?? musicMixerGroup;
+        currentMusic.outputAudioMixerGroup = group;
         currentMusic.loop = true;
         currentMusic.volume = 0;
         currentMusic.pitch = musicPitch;
         currentMusic.bypassListenerEffects = true;
         currentMusic.Play();
         musicStack.AddLast(currentMusic);
+        _musicTrackScales[currentMusic] = clampedScale;
 
         fading = 0.001f;
     }
 
-    public float MusicVolume { get; set; } = 1.0f;
-    public float SFXVolume { get; set; } = 1.0f;
+    private float _userMusicVolume = 1.0f;
+    private float _userSfxVolume = 1.0f;
+    private float _ambienceVolume = 1.0f;
+
+    /// <summary>总线音量变化通知（环境声景等非池化长循环可订阅即时刷新）。</summary>
+    public event Action OnBusVolumeChanged;
+
+    /// <summary>用户音乐总线音量（0~1，与单曲 volumeScale 独立，且不受 Mixer Snapshot 覆盖）。</summary>
+    public float MusicVolume
+    {
+        get => _userMusicVolume;
+        set => SetUserMusicVolume(value);
+    }
+
+    /// <summary>用户音效总线音量（0~1，同时联动 AmbienceVolume）。</summary>
+    public float SFXVolume
+    {
+        get => _userSfxVolume;
+        set => SetUserSfxVolume(value);
+    }
+
+    /// <summary>环境声景总线音量（0~1，默认随用户音效滑块联动）。</summary>
+    public float AmbienceVolume
+    {
+        get => _ambienceVolume;
+        set
+        {
+            _ambienceVolume = Mathf.Clamp01(value);
+            OnBusVolumeChanged?.Invoke();
+        }
+    }
+
+    public void SetUserMusicVolume(float linearVolume)
+    {
+        _userMusicVolume = Mathf.Clamp01(linearVolume);
+        if (fading <= 0f && currentMusic != null)
+            currentMusic.volume = GetTrackScale(currentMusic) * _userMusicVolume;
+        OnBusVolumeChanged?.Invoke();
+    }
+
+    public void SetUserSfxVolume(float linearVolume)
+    {
+        _userSfxVolume = Mathf.Clamp01(linearVolume);
+        _ambienceVolume = _userSfxVolume;
+        for (int i = activeSoundEmitters.Count - 1; i >= 0; i--)
+        {
+            var emitter = activeSoundEmitters[i];
+            if (emitter != null)
+                emitter.UpdateSpatial(ListenerPosition2D, _userSfxVolume);
+        }
+        OnBusVolumeChanged?.Invoke();
+    }
+
+    private float GetTrackScale(AudioSource source)
+    {
+        if (source != null && _musicTrackScales.TryGetValue(source, out float scale))
+            return scale;
+        return 1f;
+    }
 
     private void Update()
     {
@@ -388,10 +530,10 @@ public class SoundService : PersistentSingleton<SoundService>, ISoundService
         var logFraction = fraction.ToLogarithmicFraction();
 
         if (previousMusic)
-            previousMusic.volume = Mathf.Max(0, MusicVolume * (1f - logFraction));
+            previousMusic.volume = Mathf.Max(0, GetTrackScale(previousMusic) * _userMusicVolume * (1f - logFraction));
 
         if (currentMusic)
-            currentMusic.volume = logFraction * MusicVolume;
+            currentMusic.volume = logFraction * GetTrackScale(currentMusic) * _userMusicVolume;
 
         if (fraction >= 1f)
         {
@@ -399,6 +541,7 @@ public class SoundService : PersistentSingleton<SoundService>, ISoundService
             if (previousMusic)
             {
                 previousMusic.Stop();
+                _musicTrackScales.Remove(previousMusic);
                 Destroy(previousMusic);
                 previousMusic = null;
             }
@@ -459,6 +602,7 @@ public class SoundService : PersistentSingleton<SoundService>, ISoundService
     // ─── Mixer Volume Control ───
 
     [SerializeField] private AudioMixer audioMixer;
+    public AudioMixer AudioMixer { get => audioMixer; set => audioMixer = value; }
 
     public bool SetMixerVolume(string exposedParam, float linearVolume)
     {
@@ -491,7 +635,8 @@ public class SoundService : PersistentSingleton<SoundService>, ISoundService
     // ─── BGM Ducking ───
 
     [Header("BGM Ducking")]
-    [SerializeField] private string bgmVolumeParam = "BGM_Volume";
+    [SerializeField] private string bgmVolumeParam = "MusicVolume";
+    public string BgmVolumeParam { get => bgmVolumeParam; set => bgmVolumeParam = value; }
     [SerializeField] private float normalBgmDb = 0f;
     [SerializeField] private float duckedBgmDb = -12f;
     [SerializeField] private float duckAttackSpeed = 8f;

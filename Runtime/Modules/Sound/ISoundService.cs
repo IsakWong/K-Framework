@@ -49,7 +49,12 @@ public interface ISoundService
     void StopAll();
     void Clear();
     void InitAudioListener(GameObject obj);
+    Vector2 ListenerPosition2D { get; }
+    float ListenerCameraWeight { get; set; }
     float MusicVolume { get; set; }
     float SFXVolume { get; set; }
+    float AmbienceVolume { get; set; }
+    void SetUserMusicVolume(float linearVolume);
+    void SetUserSfxVolume(float linearVolume);
 }
 }

@@ -9,6 +9,9 @@ public class SoundBuilder
     private Vector3 position = Vector3.zero;
     private bool use3D;
     private float spatialOverride = -1f;
+    private bool hasSpatialProfile;
+    private SpatialAudioProfile2D spatialProfile;
+    private Transform followTarget;
 
     public SoundBuilder(SoundService soundManager)
     {
@@ -19,7 +22,24 @@ public class SoundBuilder
     {
         this.position = position;
         use3D = true;
-        spatialOverride = 0.5f;
+        return this;
+    }
+
+    public SoundBuilder WithFollowTarget(Transform target)
+    {
+        followTarget = target;
+        if (target != null)
+        {
+            position = target.position;
+            use3D = true;
+        }
+        return this;
+    }
+
+    public SoundBuilder WithSpatialProfile(in SpatialAudioProfile2D profile)
+    {
+        spatialProfile = profile;
+        hasSpatialProfile = true;
         return this;
     }
 
@@ -94,6 +114,23 @@ public class SoundBuilder
     /// </summary>
     public SoundEmitter Play(SoundCategory category = null)
     {
+        if (overrideClip == null)
+            return null;
+
+        // Resolve AudioSource parameters: category.defaults → fallback to DefaultSoundData
+        SoundData audioParams = category != null ? category.defaults : soundManager.DefaultSoundData;
+        bool usePlanarSpatial = use3D && spatialOverride != 0f;
+        SpatialAudioProfile2D resolvedProfile = hasSpatialProfile ? spatialProfile : audioParams.ToSpatialProfile();
+
+        // 2D 空间单次音效若已超出最大可听半径，直接虚拟剔除，不占用池与节流窗口。
+        if (usePlanarSpatial && !audioParams.loop)
+        {
+            Vector3 spawnPos = followTarget != null ? followTarget.position : position;
+            var preSample = SpatialAudio2D.Evaluate(soundManager.ListenerPosition2D, spawnPos, resolvedProfile);
+            if (!preSample.IsAudible)
+                return null;
+        }
+
         // 先过分类限流（纯检查），再消耗 throttle 窗口，避免被分类挡下的请求白占冷却。
         // 关键操作音（BypassConcurrency）跳过分类限流，throttle 窗口仍然生效。
         if (!bypassConcurrency && !soundManager.CanPlaySound(category))
@@ -101,9 +138,6 @@ public class SoundBuilder
 
         if (!soundManager.TryPassThrottle(throttleKey, throttleCooldown))
             return null;
-
-        // Resolve AudioSource parameters: category.defaults → fallback to DefaultSoundData
-        SoundData audioParams = category != null ? category.defaults : soundManager.DefaultSoundData;
 
         var soundEmitter = soundManager.Get();
         if (soundEmitter == null) return null;
@@ -120,18 +154,26 @@ public class SoundBuilder
         if (mixerGroup != null)
             soundEmitter.audioSource.outputAudioMixerGroup = mixerGroup;
 
-        // Volume: base → override → concurrent decay
-        float baseVol = overrideVolume >= 0 ? overrideVolume : audioParams.volume;
-        soundEmitter.audioSource.volume = soundManager.GetEffectiveVolume(category, baseVol) * soundManager.SFXVolume;
-
-        // Spatial
-        if (spatialOverride >= 0f)
-            soundEmitter.audioSource.spatialBlend = spatialOverride;
-
-        if (use3D)
-            soundEmitter.transform.position = position;
-
         soundEmitter.transform.parent = soundManager.transform;
+
+        // Volume & Spatialization: 统一 2D 感知空间化（桌面与 WebGL 一致）或纯 2D
+        float baseVol = overrideVolume >= 0 ? overrideVolume : audioParams.volume;
+        float effectiveBaseVol = soundManager.GetEffectiveVolume(category, baseVol);
+
+        if (usePlanarSpatial)
+        {
+            soundEmitter.ConfigurePlanarSpatial(
+                position,
+                resolvedProfile,
+                effectiveBaseVol,
+                soundManager.ListenerPosition2D,
+                soundManager.SFXVolume,
+                followTarget);
+        }
+        else
+        {
+            soundEmitter.Configure2D(effectiveBaseVol, soundManager.SFXVolume);
+        }
 
         // Random pitch from category config
         if (category != null && category.randomPitchRange > 0f)
