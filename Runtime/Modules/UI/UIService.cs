@@ -101,7 +101,7 @@ public class UIService : PersistentSingleton<UIService>, IUIService
         var planeDistance = settings != null ? settings.PlaneDistance : 1f;
 
         var go = new GameObject("[UI Canvas]", typeof(RectTransform));
-        DontDestroyOnLoad(go);
+        if (Application.isPlaying) DontDestroyOnLoad(go);
 
         _overlayCanvas = go.AddComponent<Canvas>();
         _overlayCanvas.renderMode = renderMode;
@@ -584,26 +584,27 @@ public class UIService : PersistentSingleton<UIService>, IUIService
             }
         }
 
-        // 2. 所有面板执行 BeginCloseSequence（OnBeforeClose + 停交互 + 发信号）
+        // 2. BeginCloseSequence 会清除 Visible，提前记录需要播放收起动画的面板。
         var closeTargets = new List<UIPanel> { panel };
         if (companions != null)
             closeTargets.AddRange(companions);
 
+        var animatedTargets = new List<UIPanel>(closeTargets.Count);
         foreach (var target in closeTargets)
         {
             if (target.Visible)
+            {
+                animatedTargets.Add(target);
                 target.BeginCloseSequence();
+            }
             else
                 target.gameObject.SetActive(false);
         }
 
         // 3. 并行播放所有关闭动画
-        var animTasks = new List<UniTask>();
-        foreach (var target in closeTargets)
-        {
-            if (target.Visible)
-                animTasks.Add(target.PlayCloseAnimationAsync());
-        }
+        var animTasks = new List<UniTask>(animatedTargets.Count);
+        foreach (var target in animatedTargets)
+            animTasks.Add(target.PlayCloseAnimationAsync());
 
         if (animTasks.Count > 0)
             await UniTask.WhenAll(animTasks);
